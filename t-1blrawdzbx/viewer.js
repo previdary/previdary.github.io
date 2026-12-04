@@ -19,17 +19,20 @@ const tok = () => localStorage.getItem('gh_ro_token') || '';
 
 async function fetchSnap() {
   const qs = new URLSearchParams(location.search), src = qs.get('src');
-  const bust = '?_=' + Date.now();
+  if (!src && !tok()) { const e = new Error('NEED_TOKEN'); e.code = 'NEED_TOKEN'; throw e; }
   let r;
   if (src) r = await fetch(src + (src.includes('?') ? '&' : '?') + '_=' + Date.now(), { cache: 'no-store' });
-  else if (tok()) r = await fetch(`https://api.github.com/repos/${CFG.repo}/contents/${CFG.path}?ref=${CFG.branch}&_=${Date.now()}`, { headers: { Authorization: 'Bearer ' + tok(), Accept: 'application/vnd.github.raw+json' }, cache: 'no-store' });
-  else r = await fetch('snapshot.json' + bust, { cache: 'no-store' });
-  if (!r.ok) throw new Error(r.status === 401 || r.status === 403 || r.status === 404 ? 'HTTP ' + r.status + ' — check the access token in ⚙ setup' : 'HTTP ' + r.status);
+  else r = await fetch(`https://api.github.com/repos/${CFG.repo}/contents/${CFG.path}?ref=${CFG.branch}&_=${Date.now()}`, { headers: { Authorization: 'Bearer ' + tok(), Accept: 'application/vnd.github.raw+json' }, cache: 'no-store' });
+  if (!r.ok) throw new Error(r.status === 401 || r.status === 403 || r.status === 404 ? 'HTTP ' + r.status + ' — check the access token in Setup' : 'HTTP ' + r.status);
   return r.json();
 }
 async function poll() {
-  try { S.snap = await fetchSnap(); S.lastOk = Date.now(); S.err = ''; render(); }
-  catch (e) { S.err = String(e.message || e); renderChrome(); if (!S.snap && S.view !== 'setup') { V.innerHTML = `<div class="panel"><h3>No data yet</h3><div class="muted">${esc(S.err)}</div><p><a class="btn" href="#/setup">Set up access</a></p></div>`; } }
+  try { S.snap = await fetchSnap(); S.lastOk = Date.now(); S.err = ''; S.needToken = false; render(); }
+  catch (e) {
+    S.needToken = e.code === 'NEED_TOKEN' || e.message === 'NEED_TOKEN';
+    S.err = S.needToken ? '' : String(e.message || e);
+    render();
+  }
 }
 setInterval(poll, 20000);
 
@@ -60,13 +63,23 @@ const coinCell = (sym, mint) => `<a href="#/coin/${esc(mint)}" style="color:#3b8
 
 function render() {
   renderChrome();
-  const s = S.snap; if (!s) return;
   const h = (location.hash || '#/bots').split('/'), v = h[1] || 'bots', arg = h.slice(2).join('/');
-  document.querySelectorAll('[data-v]').forEach(a => a.classList.toggle('on', a.dataset.v === v));
-  if (v === 'setup') return viewSetup();
+  const wantSetup = v === 'setup' || ((!S.snap) && (S.needToken || !tok()));
+  document.querySelectorAll('[data-v]').forEach(a => a.classList.toggle('on', (wantSetup ? 'setup' : v) === a.dataset.v));
+  if (wantSetup) {
+    // Don't rebuild the form on poll — that would wipe a token the user is typing.
+    if (S.view === 'setup' && $('#token')) { if ($('#ferr')) $('#ferr').textContent = S.err && !S.needToken ? S.err : ''; return; }
+    return viewSetup();
+  }
+  if (!S.snap) {
+    if (S.view === 'setup') return;
+    S.view = '';
+    V.innerHTML = `<div class="panel" id="cfg"><h3>Can't reach data</h3><div class="muted">${esc(S.err || 'Unknown error')}</div><p><a class="btn" id="opensetup" href="#/setup">Set up access</a></p></div>`;
+    return;
+  }
   const keepScroll = S.view === v && !arg ? scrollY : 0;
   killCharts(); S.view = v;
-  ({ bots: viewBots, pos: viewPos, hot: viewHot, fills: viewFills, health: viewHealth, coin: viewCoin }[v] || viewBots)(s, arg);
+  ({ bots: viewBots, pos: viewPos, hot: viewHot, fills: viewFills, health: viewHealth, coin: viewCoin }[v] || viewBots)(S.snap, arg);
   if (keepScroll) scrollTo(0, keepScroll);
 }
 window.addEventListener('hashchange', () => { S.view = ''; render(); });
@@ -124,9 +137,29 @@ function viewHealth(s) {
 }
 function viewSetup() {
   killCharts(); S.view = 'setup';
-  V.innerHTML = `<div class="panel" id="cfg"><h3>Data access</h3><p class="muted">This page is view-only. It reads a snapshot of the bots that the bot computer publishes every ~45 s. Paste a <b>read-only</b> GitHub token (Contents: read, on solana-terminal only) — it stays on this device.</p>
-  <input id="t" type="password" placeholder="github_pat_…" value="${esc(tok())}"><button id="save">Save</button> <button id="clear" class="btn" style="background:#2a3344">Remove</button><div id="msg" class="muted" style="margin-top:8px"></div></div>`;
-  $('#save').onclick = async () => { localStorage.setItem('gh_ro_token', $('#t').value.trim()); try { S.snap = await fetchSnap(); $('#msg').textContent = 'Connected ✓'; location.hash = '#/bots'; } catch (e) { $('#msg').textContent = 'Failed: ' + e.message; } };
-  $('#clear').onclick = () => { localStorage.removeItem('gh_ro_token'); $('#t').value = ''; $('#msg').textContent = 'Removed'; };
+  const first = !tok();
+  V.innerHTML = `<div class="panel" id="cfg">
+    <h3>Data access</h3>
+    <p class="muted" id="setupcopy">${first ? 'Paste your read-only token to start.' : 'This page is view-only. It reads a snapshot of the bots that the bot computer publishes every ~45 s. A <b>read-only</b> GitHub token (Contents: read, on solana-terminal only) stays on this device.'}</p>
+    <div id="ferr" class="muted" style="color:#ef4444;min-height:1em">${esc(!first && S.err ? S.err : '')}</div>
+    <form id="setupform" action="#">
+      <input id="token" name="token" type="password" inputmode="text" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="github_pat_…" value="${esc(tok())}">
+      <button type="submit" id="save">Save</button>
+      <button type="button" id="clear" class="btn" style="background:#2a3344">Remove</button>
+    </form>
+    <div id="msg" class="muted" style="margin-top:8px"></div>
+  </div>`;
+  const save = async (ev) => {
+    if (ev) ev.preventDefault();
+    const val = ($('#token').value || '').trim();
+    if (!val) { $('#msg').textContent = 'Paste a token first.'; return; }
+    localStorage.setItem('gh_ro_token', val);
+    $('#msg').textContent = 'Saved — fetching data…';
+    try { S.snap = await fetchSnap(); S.err = ''; S.needToken = false; $('#msg').textContent = 'Connected ✓'; location.hash = '#/bots'; render(); }
+    catch (e) { $('#msg').textContent = 'Failed: ' + (e.message === 'NEED_TOKEN' ? 'token missing' : e.message); }
+  };
+  $('#setupform').addEventListener('submit', save);
+  $('#save').addEventListener('click', save);
+  $('#clear').addEventListener('click', (ev) => { ev.preventDefault(); localStorage.removeItem('gh_ro_token'); $('#token').value = ''; S.snap = null; S.needToken = true; S.err = ''; $('#msg').textContent = 'Removed'; renderChrome(); });
 }
-poll(); if (!location.hash) location.hash = '#/bots';
+poll();
